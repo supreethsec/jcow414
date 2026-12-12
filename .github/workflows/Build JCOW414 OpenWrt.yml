@@ -27,23 +27,62 @@ jobs:
             python3-setuptools rsync swig unzip zlib1g-dev \
             file wget subversion libelf-dev
 
-      - name: Update and install feeds
+            - name: Update and install feeds
         run: |
           ./scripts/feeds update -a
           ./scripts/feeds install -a
+          # Fix MIPS16 assembly issue in glib2 if libffi is missing
+          sed -i '/PKG_RELEASE:=/a PKG_USE_MIPS16:=0' feeds/packages/libs/glib2/Makefile || true
 
-      - name: Load JCOW414 configuration
+      - name: Load config and run pre-flight dependency check
         run: |
           cp jcow414.defconfig .config
           make defconfig
+          make prereq
 
-      - name: Download sources
+          echo "Checking for missing packages or unmet dependencies..."
+          MISSING=0
+          # 1. Verify every enabled package exists in OpenWrt's package metadata
+          for pkg in $(grep -E '^CONFIG_PACKAGE_[^=]+=(y|m)$' .config | sed -E 's/^CONFIG_PACKAGE_([^=]+)=.*/\1/'); do
+            if ! grep -q "^Package: $pkg$" tmp/.packageinfo; then
+              echo "::error::Enabled package '$pkg' is missing from package metadata!"
+              MISSING=1
+            fi
+          done
+
+          # 2. Check if any enabled package relies on a missing feed dependency
+          if make -n package/compile 2>&1 | grep -q "does not exist"; then
+            echo "::warning::Some Makefiles reference missing dependencies (check logs above)."
+          fi
+
+          if [ "$MISSING" -eq 1 ]; then
+            echo "::error::Pre-flight dependency check failed. Aborting before compilation."
+            exit 1
+          fi
+
+      - name: Cache OpenWrt tools and toolchain
+        uses: actions/cache@v4
+        with:
+          path: |
+            dl
+            staging_dir/host
+            staging_dir/toolchain-*
+          key: openwrt-toolchain-${{ runner.os }}-${{ hashFiles('jcow414.defconfig', 'toolchain/**', 'tools/**') }}
+          restore-keys: |
+            openwrt-toolchain-${{ runner.os }}-
+
+      - name: Download package sources
         run: |
           make download -j$(nproc)
           find dl -size -1024c -exec ls -l {} \;
           find dl -size -1024c -exec rm -f {} \;
 
-      - name: Compile firmware
+      - name: Build tools and toolchain
+        run: |
+          make tools/compile -j$(nproc) || make tools/compile -j1 V=s
+          make toolchain/compile -j$(nproc) || make toolchain/compile -j1 V=s
+
+      - name: Build firmware
         run: |
           make -j$(nproc) || make -j1 V=s
 
